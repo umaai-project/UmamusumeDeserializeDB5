@@ -69,24 +69,44 @@ namespace UmamusumeDeserializeDB5.Generator
             var refMap = await FetchRefMapAsync(http);
             AnsiConsole.MarkupLine($"[grey]站点版本 {Markup.Escape(version)}，spData 来自 {Markup.Escape(spUrl)}[/]");
 
-            var coursePkg = BuildCourseFactor(sp, shotData, refMap, spSource, version);
+            var up = ((JArray)sp["up"]!).Select(u => (string)u[0]!).ToList();
+            if (up.Count == 0)
+                throw new InvalidOperationException("upcoming 为空，无法确定大赛赛道");
+
+            // 竞技场：courses 里 jjc-* 的虚拟赛道
+            var jjc = ((JArray)sp["courses"]!)
+                .Where(c => ((string)c[0]!).StartsWith("jjc-", StringComparison.Ordinal))
+                .Select(c => (string)c[0]!)
+                .ToList();
+
+            // 往期大赛：g1 非空的赛道
+            var g1 = (sp["g1"] as JObject)?.Properties()
+                .Where(p => p.Value is JArray arr && arr.Count > 0)
+                .Select(p => p.Name)
+                .ToList() ?? [];
+
+            // skill_course_factor = 当期大赛 + 竞技场，只含档位
+            var cfCids = up.Concat(jjc).Distinct().ToList();
+            var coursePkg = BuildCourseFactor(sp, shotData, refMap, spSource, version, cfCids, up, jjc);
             var cfPath = Path.Combine(outputDir, COURSE_FACTOR_FILE);
             SaveBr(cfPath, coursePkg);
 
-            var cids = ((JArray)coursePkg["meta"]!["upcoming"]!).Select(u => (string)u["courseId"]!).ToList();
-            if (cids.Count == 0)
-                throw new InvalidOperationException("upcoming 为空，无法确定大赛赛道");
-
-            var meetingPkg = await BuildChampionMeetingAsync(http, cids, coursePkg, version);
+            // skill_champion_meeting = 当期大赛 + 往期大赛(G1)，只含马身
+            var cmCids = up.Concat(g1).Distinct().ToList();
+            var cmCourses = new JArray(((JArray)sp["courses"]!)
+                .Where(c => cmCids.Contains((string)c[0]!))
+                .Select(c => c.DeepClone()));
+            var meetingPkg = await BuildChampionMeetingAsync(http, cmCids, cmCourses, version, up, g1);
             var cmPath = Path.Combine(outputDir, CHAMPION_MEETING_FILE);
             SaveBr(cmPath, meetingPkg);
 
-            SelfCheck(cfPath, cmPath, cids);
+            SelfCheck(cfPath, cmPath, cfCids, cmCids);
 
             sw.Stop();
             AnsiConsole.MarkupLine(
-                $"[green]Ebot 数据包完成[/] 赛道 {cids.Count} / 技能 {meetingPkg["meta"]!["skillCount"]} / " +
-                $"{COURSE_FACTOR_FILE} {new FileInfo(cfPath).Length} B / {CHAMPION_MEETING_FILE} {new FileInfo(cmPath).Length} B / " +
+                $"[green]Ebot 数据包完成[/] 技能 {meetingPkg["meta"]!["skillCount"]} / " +
+                $"{COURSE_FACTOR_FILE} 赛道 {cfCids.Count}（大赛 {up.Count} + 竞技场 {jjc.Count}）{new FileInfo(cfPath).Length} B / " +
+                $"{CHAMPION_MEETING_FILE} 赛道 {((JArray)meetingPkg["meta"]!["courses"]!).Count}（目标 {cmCids.Count}）{new FileInfo(cmPath).Length} B / " +
                 $"{sw.Elapsed.TotalSeconds:F1}s");
         }
 
@@ -239,15 +259,15 @@ namespace UmamusumeDeserializeDB5.Generator
         // ---------- 构建 ----------
 
         static JObject BuildCourseFactor(
-            JObject sp, JObject shotData, Dictionary<string, long> refMap, string spSource, string version)
+            JObject sp, JObject shotData, Dictionary<string, long> refMap, string spSource, string version,
+            List<string> keep, List<string> upCids, List<string> jjcCids)
         {
             var up = (JArray)sp["up"]!;
-            var keep = up.Select(u => (string)u[0]!).ToList();
             var per = (JObject)sp["per"]!;
 
             var missing = keep.Where(k => !per.ContainsKey(k)).ToList();
             if (missing.Count > 0)
-                throw new InvalidOperationException("up 中的赛道缺少 per：" + string.Join(", ", missing));
+                throw new InvalidOperationException("需要生成档位的赛道缺少 per：" + string.Join(", ", missing));
 
             var courses = new JArray();
             foreach (var c in (JArray)sp["courses"]!)
@@ -286,7 +306,12 @@ namespace UmamusumeDeserializeDB5.Generator
                 ["builtAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
                 ["sourceHash"] = Sha256Hex(spSource)[..16],
                 ["upcoming"] = upcoming,
-                ["note"] = "只包含最近大赛赛道；per.t/k/r 为 457 技能×4 跑法"
+                ["tiers"] = new JObject
+                {
+                    ["upcoming"] = new JArray(upCids),
+                    ["jjc"] = new JArray(jjcCids)
+                },
+                ["note"] = "只含档位（per.t/k/r，457 技能×4 跑法），覆盖当期大赛与竞技场；不含马身"
             };
 
             return new JObject
@@ -302,22 +327,38 @@ namespace UmamusumeDeserializeDB5.Generator
         }
 
         static async Task<JObject> BuildChampionMeetingAsync(
-            HttpClient http, List<string> cids, JObject coursePkg, string version)
+            HttpClient http, List<string> cids, JArray courses, string version,
+            List<string> upCids, List<string> g1Cids)
         {
             var raws = new Dictionary<string, string>();
             var fetchedAt = new JObject();
+            var missing = new List<string>();
             foreach (var cid in cids)
             {
-                raws[cid] = await FetchTextAsync(http, BaseUrl + "db/" + cid + ".js");
-                fetchedAt[cid] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                try
+                {
+                    raws[cid] = await FetchTextAsync(http, BaseUrl + "db/" + cid + ".js");
+                    fetchedAt[cid] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                }
+                catch (HttpRequestException e) when (e.StatusCode == System.Net.HttpStatusCode.NotFound)
+                {
+                    // 海外/地方赛道站点没给马身预计算，跳过但记录
+                    missing.Add(cid);
+                }
             }
+            if (missing.Count > 0)
+                AnsiConsole.MarkupLine($"[yellow]站点没有这些赛道的马身数据（404），已跳过：{Markup.Escape(string.Join(", ", missing))}[/]");
+            if (raws.Count == 0)
+                throw new InvalidOperationException("所有赛道都取不到马身数据，站点结构可能已变化");
+
+            var availCids = cids.Where(c => raws.ContainsKey(c)).ToList();
 
             var body = new JObject();
             var score = new JObject();
             var range = new JObject();
             int? skillCount = null;
 
-            foreach (var cid in cids)
+            foreach (var cid in availCids)
             {
                 var db = ParseJsonp(raws[cid], cid);
                 var ids = db.Properties().Select(p => p.Name).ToList();
@@ -381,7 +422,7 @@ namespace UmamusumeDeserializeDB5.Generator
                 range[cid] = g;
             }
 
-            var engineHash = "sha256:" + Sha256Hex(string.Join("\n", cids.Select(c => raws[c])))[..32];
+            var engineHash = "sha256:" + Sha256Hex(string.Join("\n", availCids.Select(c => raws[c])))[..32];
 
             var meta = new JObject
             {
@@ -391,8 +432,9 @@ namespace UmamusumeDeserializeDB5.Generator
                 ["engineHash"] = engineHash,
                 ["builtAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
                 ["fetchedAt"] = fetchedAt,
-                ["sourceUrls"] = new JArray(cids.Select(c => (JToken)(BaseUrl + "db/" + c + ".js"))),
-                ["courses"] = new JArray(cids),
+                ["sourceUrls"] = new JArray(availCids.Select(c => (JToken)(BaseUrl + "db/" + c + ".js"))),
+                ["courses"] = new JArray(availCids),
+                ["missing"] = new JArray(missing),
                 ["styles"] = new JArray(Styles),
                 ["skillCount"] = skillCount,
                 ["panel"] = new JObject
@@ -408,15 +450,20 @@ namespace UmamusumeDeserializeDB5.Generator
                 {
                     ["body"] = "马身", ["score"] = "站点评分", ["range"] = "马身浮动 [下限,上限]"
                 },
+                ["tiers"] = new JObject
+                {
+                    ["upcoming"] = new JArray(upCids),
+                    ["g1"] = new JArray(g1Cids.Where(c => !upCids.Contains(c)))
+                },
                 ["encoding"] = "36进制：评分/10，马身/100，空串=NaN",
                 ["zeroMeans"] = "该跑法下技能无收益或开不出来（站点口径）",
-                ["note"] = "只含站点「最近大赛」赛道；key 缺失=站点该赛道无此技能数据"
+                ["note"] = "只含马身收益，覆盖当期大赛与往期大赛(G1)；不含竞技场；key 缺失=站点该赛道无此技能数据"
             };
 
             return new JObject
             {
                 ["meta"] = meta,
-                ["courses"] = coursePkg["courses"]!.DeepClone(),
+                ["courses"] = new JArray(((JArray)courses).Where(c => availCids.Contains((string)c[0]!)).Select(c => c.DeepClone())),
                 ["body"] = body,
                 ["score"] = score,
                 ["range"] = range
@@ -450,25 +497,28 @@ namespace UmamusumeDeserializeDB5.Generator
         static JToken ReadBr(string path)
             => JToken.Parse(Encoding.UTF8.GetString(Brotli.Decompress(File.ReadAllBytes(path))));
 
-        static void SelfCheck(string cfPath, string cmPath, List<string> cids)
+        static void SelfCheck(string cfPath, string cmPath, List<string> cfCids, List<string> cmCids)
         {
             var cf = ReadBr(cfPath);
             var per = (JObject)cf["per"]!;
-            if (per.Count != cids.Count)
-                throw new InvalidOperationException($"自检失败：per 数量 {per.Count} != 赛道数 {cids.Count}");
-            foreach (var cid in cids)
+            if (per.Count != cfCids.Count)
+                throw new InvalidOperationException($"自检失败：per 数量 {per.Count} != 档位赛道数 {cfCids.Count}");
+            foreach (var cid in cfCids)
                 if (((string?)per[cid]!["t"])?.Length != 1828)
                     throw new InvalidOperationException($"自检失败：{cid} 的 per.t 长度不是 1828");
 
             var cm = ReadBr(cmPath);
             var skillCount = (int)cm["meta"]!["skillCount"]!;
             var body = (JObject)cm["body"]!;
+            var bodyCids = body.Properties().Select(p => p.Name).ToList();
+            if (bodyCids.Count == 0)
+                throw new InvalidOperationException("自检失败：马身包没有赛道");
             var cells = 0;
-            foreach (var cid in cids)
+            foreach (var cid in bodyCids)
                 for (int st = 0; st < 4; st++)
                     cells += ((JObject)body[cid]![st.ToString()]!).Count;
-            if (cells != cids.Count * 4 * skillCount)
-                throw new InvalidOperationException($"自检失败：格子数 {cells} != {cids.Count}×4×{skillCount}");
+            if (cells != bodyCids.Count * 4 * skillCount)
+                throw new InvalidOperationException($"自检失败：马身格子数 {cells} != {bodyCids.Count}×4×{skillCount}");
         }
 
         static string Sha256Hex(string text)
