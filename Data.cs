@@ -15,8 +15,10 @@ namespace UmamusumeDeserializeDB5
         // 是否适用台服数据的开关，有台服数据时需要设为true
         public bool UseTw { get; set; } = false;
         public string StoryDataPath { get; set; } = string.Empty;
+        // 是否在生成主数据时一并抓取 Ebot 站点数据包（skill_course_factor.br / skill_champion_meeting.br）
+        public bool UseEbot { get; set; } = true;
 
-        public static DataConfig Load()
+        public static DataConfig Load(bool validatePaths = true)
         {
             if (!File.Exists(DEFAULT_PATH))
                 throw new FileNotFoundException($"未找到默认配置文件: {DEFAULT_PATH}", DEFAULT_PATH);
@@ -34,6 +36,9 @@ namespace UmamusumeDeserializeDB5
             }
             var config = defaultJson.ToObject<DataConfig>()
                 ?? throw new InvalidOperationException("配置文件解析失败");
+
+            if (!validatePaths)
+                return config;
 
             // 校验配置中引用的文件路径（一次收集所有错误，避免用户多次试错）
             var missing = new List<string>();

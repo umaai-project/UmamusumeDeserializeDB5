@@ -17,6 +17,26 @@ namespace UmamusumeDeserializeDB5
                 SkillPlanningDataGenerator.Generate(args[1], args[2]);
                 return;
             }
+            if (args.Length >= 1 && args[0] == "--ebot")
+            {
+                // 只抓 Ebot 站点数据包，不依赖 master.mdb；便于单独调试
+                Console.OutputEncoding = Encoding.UTF8;
+                try
+                {
+                    // 只抓 Ebot，不要求 master.mdb / 剧本数据就位
+                    Data.Config = DataConfig.Load(validatePaths: false);
+                }
+                catch (Exception e)
+                {
+                    AnsiConsole.MarkupLine($"[red]{e.Message}[/]");
+                    Environment.ExitCode = 1;
+                    return;
+                }
+                var target = args.Length >= 2 ? Path.GetFullPath(args[1]) : Path.GetFullPath("./output/ja-JP");
+                var built = await EbotData.GenerateAsync(target);
+                Environment.ExitCode = built ? 0 : 1;
+                return;
+            }
             var sw = new Stopwatch();
             sw.Start();
             Console.OutputEncoding = Encoding.UTF8;
@@ -32,6 +52,8 @@ namespace UmamusumeDeserializeDB5
             }
 
             Directory.CreateDirectory("./output/ja-JP/");
+            // Ebot 数据包与 master.mdb 无关，先抓好写进 ja-JP，后面打 zip 时一并收走
+            var ebotBuilt = await EbotData.GenerateAsync(Path.GetFullPath("./output/ja-JP"));
             Directory.SetCurrentDirectory("./output/ja-JP/");
             new CardName().Generate();
             var stories = new Events().Generate();
@@ -62,6 +84,13 @@ namespace UmamusumeDeserializeDB5
             {
                 Directory.CreateDirectory("../../output/zh-TW/");
                 Directory.SetCurrentDirectory("../../output/zh-TW/");
+                if (ebotBuilt)
+                {
+                    // Ebot 数据包只含 id 与数值，与语言无关，直接复用日版产物
+                    foreach (var f in new[] { EbotData.COURSE_FACTOR_FILE, EbotData.CHAMPION_MEETING_FILE })
+                        File.Copy(Path.Combine("../../output/ja-JP", f), f, true);
+                    AnsiConsole.MarkupLine("[grey]已复制 Ebot 数据包到 zh-TW[/]");
+                }
                 Data.UseTw();
                 new CardName().Generate();
                 await new NewEvents().Generate(stories, jpMaleEvents);

@@ -1,0 +1,477 @@
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using Spectre.Console;
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace UmamusumeDeserializeDB5.Generator
+{
+    /// <summary>
+    /// 抓取 Ebot 站点（shadysidedev.cn）的预计算数据，生成 skill_course_factor.br 与 skill_champion_meeting.br。
+    /// 站点无 API：赛道/技能/档位在 shot.html 引用的 img/x/&lt;hash&gt;.js（EBD.spData），
+    /// 因子表在 shot.html 的内联 JSON，马身在 db/&lt;courseId&gt;.js（JSONP）。
+    /// 文件名与内联顺序都会变，一律按内容特征定位；找不到就报错，不做静默降级。
+    /// 每次运行都重新抓取，不做本地缓存。
+    /// </summary>
+    internal static class EbotData
+    {
+        public const string COURSE_FACTOR_FILE = "skill_course_factor.br";
+        public const string CHAMPION_MEETING_FILE = "skill_champion_meeting.br";
+
+        const string BaseUrl = "https://www.shadysidedev.cn/";
+        const int TimeoutSeconds = 120;
+        static readonly string[] Styles = ["逃", "先", "差", "追"];
+        const string SpMarker = "[\"spData\"]=";
+        const string DbcMarker = "window.__dbc(";
+
+        public static async Task<bool> GenerateAsync(string outputDir)
+        {
+            if (!Data.Config.UseEbot)
+            {
+                AnsiConsole.MarkupLine("[grey]Ebot 数据包已跳过（appsettings.json -> UseEbot = false）[/]");
+                return false;
+            }
+
+            try
+            {
+                await GenerateCoreAsync(outputDir);
+                return true;
+            }
+            catch (Exception e)
+            {
+                AnsiConsole.MarkupLine($"[yellow]{Markup.Escape($"Ebot 数据包生成失败：{e.Message}")}[/]");
+                AnsiConsole.MarkupLine("[yellow]已跳过 Ebot 数据包，主数据生成继续[/]");
+                return false;
+            }
+        }
+
+        static async Task GenerateCoreAsync(string outputDir)
+        {
+            var sw = Stopwatch.StartNew();
+            Directory.CreateDirectory(outputDir);
+
+            using var http = CreateHttpClient();
+
+            AnsiConsole.MarkupLine("[grey]抓取 Ebot 站点数据…[/]");
+            var shotHtml = await FetchTextAsync(http, BaseUrl + "shot.html");
+            var shotData = FindInlineJson(shotHtml, o => o["fac"] is JObject && o["inhIds"] is JArray)
+                ?? throw new InvalidOperationException("shot.html 里找不到含 fac/inhIds 的内联 JSON，站点结构可能已变化");
+
+            var (spSource, spUrl) = await FetchSpDataAsync(http, shotHtml);
+            var sp = ParseSpData(spSource);
+            var version = (string?)sp["v"] ?? string.Empty;
+            if (version.Length == 0)
+                throw new InvalidOperationException("spData 缺少版本号 v");
+
+            var refMap = await FetchRefMapAsync(http);
+            AnsiConsole.MarkupLine($"[grey]站点版本 {Markup.Escape(version)}，spData 来自 {Markup.Escape(spUrl)}[/]");
+
+            var coursePkg = BuildCourseFactor(sp, shotData, refMap, spSource, version);
+            var cfPath = Path.Combine(outputDir, COURSE_FACTOR_FILE);
+            SaveBr(cfPath, coursePkg);
+
+            var cids = ((JArray)coursePkg["meta"]!["upcoming"]!).Select(u => (string)u["courseId"]!).ToList();
+            if (cids.Count == 0)
+                throw new InvalidOperationException("upcoming 为空，无法确定大赛赛道");
+
+            var meetingPkg = await BuildChampionMeetingAsync(http, cids, coursePkg, version);
+            var cmPath = Path.Combine(outputDir, CHAMPION_MEETING_FILE);
+            SaveBr(cmPath, meetingPkg);
+
+            SelfCheck(cfPath, cmPath, cids);
+
+            sw.Stop();
+            AnsiConsole.MarkupLine(
+                $"[green]Ebot 数据包完成[/] 赛道 {cids.Count} / 技能 {meetingPkg["meta"]!["skillCount"]} / " +
+                $"{COURSE_FACTOR_FILE} {new FileInfo(cfPath).Length} B / {CHAMPION_MEETING_FILE} {new FileInfo(cmPath).Length} B / " +
+                $"{sw.Elapsed.TotalSeconds:F1}s");
+        }
+
+        // ---------- 抓取 ----------
+
+        static HttpClient CreateHttpClient()
+        {
+            var handler = new HttpClientHandler
+            {
+                // 站点证书链异常
+                ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
+                AutomaticDecompression = System.Net.DecompressionMethods.All
+            };
+            var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(TimeoutSeconds) };
+            http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36");
+            return http;
+        }
+
+        static async Task<string> FetchTextAsync(HttpClient http, string url)
+        {
+            using var resp = await http.GetAsync(url);
+            resp.EnsureSuccessStatusCode();
+            return Encoding.UTF8.GetString(await resp.Content.ReadAsByteArrayAsync());
+        }
+
+        static async Task<(string Text, string Url)> FetchSpDataAsync(HttpClient http, string shotHtml)
+        {
+            foreach (var src in FindScriptSrcs(shotHtml))
+            {
+                if (src.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                    src.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var url = new Uri(new Uri(BaseUrl), src).ToString();
+                var text = await FetchTextAsync(http, url);
+                if (text.Contains(SpMarker, StringComparison.Ordinal))
+                    return (text, url);
+            }
+            throw new InvalidOperationException("shot.html 引用的脚本里没有 EBD.spData");
+        }
+
+        static async Task<Dictionary<string, long>> FetchRefMapAsync(HttpClient http)
+        {
+            var html = await FetchTextAsync(http, BaseUrl + "database.html");
+            var sim = FindInlineJson(html, o => o["ref"] is JObject && o["crs"] is JToken);
+            var map = new Dictionary<string, long>();
+            if (sim is null)
+            {
+                AnsiConsole.MarkupLine("[yellow]database.html 里没找到含 ref/crs 的内联 JSON，upcoming.ref 留空[/]");
+                return map;
+            }
+            foreach (var p in ((JObject)sim["ref"]!).Properties())
+                if (p.Value.Type == JTokenType.Integer)
+                    map[p.Name] = (long)p.Value;
+            return map;
+        }
+
+        // ---------- 解析 ----------
+
+        static JObject ParseSpData(string source)
+        {
+            var i = source.IndexOf(SpMarker, StringComparison.Ordinal);
+            if (i < 0)
+                throw new InvalidOperationException("spData 脚本里没有 [\"spData\"]= 标记");
+            var start = i + SpMarker.Length;
+            var end = source.LastIndexOf(';');
+            if (end <= start)
+                throw new InvalidOperationException("spData 脚本结尾缺少分号");
+            return JObject.Parse(source[start..end].Trim());
+        }
+
+        static JObject ParseJsonp(string txt, string expectCid)
+        {
+            var i = txt.LastIndexOf(DbcMarker, StringComparison.Ordinal);
+            if (i < 0)
+                throw new InvalidOperationException("没有 window.__dbc( 标记");
+            var rest = txt[(i + DbcMarker.Length)..];
+            var comma = rest.IndexOf(',');
+            if (comma < 0)
+                throw new InvalidOperationException("JSONP 参数分隔符缺失");
+            var cid = JsonConvert.DeserializeObject<string>(rest[..comma].Trim()) ?? string.Empty;
+            if (cid != expectCid)
+                throw new InvalidOperationException($"courseId 不匹配：文件内 {cid}，期望 {expectCid}");
+            var body = Regex.Replace(rest[(comma + 1)..].Trim(), @"\)\s*;?\s*$", string.Empty);
+            return JObject.Parse(body);
+        }
+
+        static JObject? FindInlineJson(string html, Func<JObject, bool> predicate)
+        {
+            foreach (Match m in Regex.Matches(html, @"<script(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)</script>", RegexOptions.IgnoreCase))
+            {
+                var body = m.Groups[1].Value.Trim();
+                if (body.Length == 0 || body[0] != '{')
+                    continue;
+                JObject obj;
+                try { obj = JObject.Parse(body); }
+                catch { continue; }
+                if (predicate(obj))
+                    return obj;
+            }
+            return null;
+        }
+
+        static List<string> FindScriptSrcs(string html)
+            => Regex.Matches(html, @"<script[^>]*\bsrc\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase)
+                .Select(m => m.Groups[1].Value)
+                .ToList();
+
+        static bool TryN36(string s, int divisor, out double value)
+        {
+            value = 0;
+            if (string.IsNullOrEmpty(s) || !TryParse36(s, out var raw))
+                return false;
+            value = raw / (double)divisor;
+            return true;
+        }
+
+        // Convert.ToInt32 只支持 2/8/10/16 进制，站点用 36 进制，这里自己解
+        static bool TryParse36(string s, out long value)
+        {
+            value = 0;
+            var negative = false;
+            if (s.Length > 0 && (s[0] == '-' || s[0] == '+'))
+            {
+                negative = s[0] == '-';
+                s = s[1..];
+            }
+            if (s.Length == 0)
+                return false;
+            foreach (var ch in s)
+            {
+                int digit = ch switch
+                {
+                    >= '0' and <= '9' => ch - '0',
+                    >= 'a' and <= 'z' => ch - 'a' + 10,
+                    >= 'A' and <= 'Z' => ch - 'A' + 10,
+                    _ => -1
+                };
+                if (digit < 0)
+                    return false;
+                value = value * 36 + digit;
+                if (value > int.MaxValue)
+                    return false;
+            }
+            if (negative)
+                value = -value;
+            return true;
+        }
+
+        // ---------- 构建 ----------
+
+        static JObject BuildCourseFactor(
+            JObject sp, JObject shotData, Dictionary<string, long> refMap, string spSource, string version)
+        {
+            var up = (JArray)sp["up"]!;
+            var keep = up.Select(u => (string)u[0]!).ToList();
+            var per = (JObject)sp["per"]!;
+
+            var missing = keep.Where(k => !per.ContainsKey(k)).ToList();
+            if (missing.Count > 0)
+                throw new InvalidOperationException("up 中的赛道缺少 per：" + string.Join(", ", missing));
+
+            var courses = new JArray();
+            foreach (var c in (JArray)sp["courses"]!)
+                if (keep.Contains((string)c[0]!))
+                    courses.Add(c.DeepClone());
+
+            var perOut = new JObject();
+            foreach (var k in keep)
+                perOut[k] = per[k]!.DeepClone();
+
+            var factors = new JObject();
+            foreach (var p in ((JObject)shotData["fac"]!).Properties())
+                factors[p.Name] = p.Value is JArray arr && arr.Count > 0 ? arr[0].DeepClone() : JValue.CreateNull();
+
+            var upcoming = new JArray();
+            foreach (var u in up)
+            {
+                var cid = (string)u[0]!;
+                var item = new JObject
+                {
+                    ["courseId"] = cid,
+                    ["meeting"] = u[1]?.DeepClone() ?? JValue.CreateNull(),
+                    ["raceDate"] = u[2]?.DeepClone() ?? JValue.CreateNull(),
+                    ["entryDate"] = u[3]?.DeepClone() ?? JValue.CreateNull(),
+                    ["kind"] = u[4]?.DeepClone() ?? JValue.CreateNull(),
+                    ["ref"] = refMap.TryGetValue(cid, out var r) ? (JToken)r : JValue.CreateNull()
+                };
+                upcoming.Add(item);
+            }
+
+            var meta = new JObject
+            {
+                ["schema"] = 1,
+                ["kind"] = "skill_course_factor",
+                ["sourceVersion"] = version,
+                ["builtAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+                ["sourceHash"] = Sha256Hex(spSource)[..16],
+                ["upcoming"] = upcoming,
+                ["note"] = "只包含最近大赛赛道；per.t/k/r 为 457 技能×4 跑法"
+            };
+
+            return new JObject
+            {
+                ["meta"] = meta,
+                ["courses"] = courses,
+                ["skills"] = sp["skills"]!.DeepClone(),
+                ["per"] = perOut,
+                ["gates"] = sp["gates"]!.DeepClone(),
+                ["inhIds"] = shotData["inhIds"]!.DeepClone(),
+                ["factors"] = factors
+            };
+        }
+
+        static async Task<JObject> BuildChampionMeetingAsync(
+            HttpClient http, List<string> cids, JObject coursePkg, string version)
+        {
+            var raws = new Dictionary<string, string>();
+            var fetchedAt = new JObject();
+            foreach (var cid in cids)
+            {
+                raws[cid] = await FetchTextAsync(http, BaseUrl + "db/" + cid + ".js");
+                fetchedAt[cid] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+            }
+
+            var body = new JObject();
+            var score = new JObject();
+            var range = new JObject();
+            int? skillCount = null;
+
+            foreach (var cid in cids)
+            {
+                var db = ParseJsonp(raws[cid], cid);
+                var ids = db.Properties().Select(p => p.Name).ToList();
+                if (ids.Count < 500)
+                    throw new InvalidOperationException($"{cid}: 技能数异常少（{ids.Count}），疑似抓到错误页面");
+                if (skillCount is null)
+                    skillCount = ids.Count;
+                else if (skillCount != ids.Count)
+                    throw new InvalidOperationException($"各赛道技能数不一致：{skillCount} vs {ids.Count}");
+
+                var b = NewStyleSlots();
+                var s = NewStyleSlots();
+                var g = NewStyleSlots();
+
+                foreach (var id in ids)
+                {
+                    if (db[id] is not JArray rec || rec.Count < 5)
+                        throw new InvalidOperationException($"{cid}/{id}: 记录结构异常");
+
+                    var sc = ((string?)rec[0] ?? string.Empty).Split(',');
+                    var ln = ((string?)rec[1] ?? string.Empty).Split(',');
+                    var rg = (string?)rec[2] ?? string.Empty;
+
+                    if (sc.Length != 4 || ln.Length != 4)
+                        throw new InvalidOperationException($"{cid}/{id}: 列数不是 4（评分 {sc.Length}、马身 {ln.Length}）");
+
+                    for (int st = 0; st < 4; st++)
+                    {
+                        if (ln[st].Length > 0)
+                        {
+                            if (!TryN36(ln[st], 100, out var lv))
+                                throw new InvalidOperationException($"{cid}/{id}/style{st}: 马身无法解码（{ln[st]}）");
+                            ((JObject)b[st.ToString()]!)[id] = lv;
+                        }
+                        if (sc[st].Length > 0)
+                        {
+                            if (!TryN36(sc[st], 10, out var sv))
+                                throw new InvalidOperationException($"{cid}/{id}/style{st}: 评分无法解码（{sc[st]}）");
+                            ((JObject)s[st.ToString()]!)[id] = sv;
+                        }
+                    }
+
+                    if (rg.Length == 0)
+                        continue;
+                    var parts = rg.Split(',');
+                    if (parts.Length != 4)
+                        throw new InvalidOperationException($"{cid}/{id}: 浮动列数不是 4");
+                    for (int st = 0; st < 4; st++)
+                    {
+                        if (parts[st].Length == 0)
+                            continue;
+                        var lh = parts[st].Split(':');
+                        if (lh.Length != 2 || !TryN36(lh[0], 100, out var lo) || !TryN36(lh[1], 100, out var hi))
+                            throw new InvalidOperationException($"{cid}/{id}/style{st}: 浮动无法解码（{parts[st]}）");
+                        ((JObject)g[st.ToString()]!)[id] = new JArray(lo, hi);
+                    }
+                }
+
+                body[cid] = b;
+                score[cid] = s;
+                range[cid] = g;
+            }
+
+            var engineHash = "sha256:" + Sha256Hex(string.Join("\n", cids.Select(c => raws[c])))[..32];
+
+            var meta = new JObject
+            {
+                ["schema"] = 1,
+                ["kind"] = "skill_champion_meeting",
+                ["sourceVersion"] = version,
+                ["engineHash"] = engineHash,
+                ["builtAt"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+                ["fetchedAt"] = fetchedAt,
+                ["sourceUrls"] = new JArray(cids.Select(c => (JToken)(BaseUrl + "db/" + c + ".js"))),
+                ["courses"] = new JArray(cids),
+                ["styles"] = new JArray(Styles),
+                ["skillCount"] = skillCount,
+                ["panel"] = new JObject
+                {
+                    ["sp"] = 2200, ["po"] = 1700, ["gu"] = 1200, ["wi"] = 1600, ["st"] = "perCourse"
+                },
+                ["fixes"] = new JObject
+                {
+                    ["going"] = "良", ["mood"] = 0, ["moodLabel"] = "绝好调", ["dist"] = "S", ["grd"] = "A",
+                    ["corr"] = "max", ["pdm"] = true, ["pdmRel"] = true, ["env"] = false, ["green"] = 0, ["gsk"] = false
+                },
+                ["unit"] = new JObject
+                {
+                    ["body"] = "马身", ["score"] = "站点评分", ["range"] = "马身浮动 [下限,上限]"
+                },
+                ["encoding"] = "36进制：评分/10，马身/100，空串=NaN",
+                ["zeroMeans"] = "该跑法下技能无收益或开不出来（站点口径）",
+                ["note"] = "只含站点「最近大赛」赛道；key 缺失=站点该赛道无此技能数据"
+            };
+
+            return new JObject
+            {
+                ["meta"] = meta,
+                ["courses"] = coursePkg["courses"]!.DeepClone(),
+                ["body"] = body,
+                ["score"] = score,
+                ["range"] = range
+            };
+        }
+
+        static JObject NewStyleSlots()
+        {
+            var o = new JObject();
+            for (int st = 0; st < 4; st++)
+                o[st.ToString()] = new JObject();
+            return o;
+        }
+
+        // ---------- 落盘与自检 ----------
+
+        static void SaveBr(string path, JToken token)
+        {
+            var json = token.ToString(Formatting.None);
+            File.WriteAllBytes(path, CompressBrotli(Encoding.UTF8.GetBytes(json)));
+        }
+
+        static byte[] CompressBrotli(byte[] input)
+        {
+            var buffer = new byte[BrotliEncoder.GetMaxCompressedLength(input.Length)];
+            if (BrotliEncoder.TryCompress(input, buffer, out var written, 11, 22))
+                return buffer[..written];
+            return Brotli.Compress(input);
+        }
+
+        static JToken ReadBr(string path)
+            => JToken.Parse(Encoding.UTF8.GetString(Brotli.Decompress(File.ReadAllBytes(path))));
+
+        static void SelfCheck(string cfPath, string cmPath, List<string> cids)
+        {
+            var cf = ReadBr(cfPath);
+            var per = (JObject)cf["per"]!;
+            if (per.Count != cids.Count)
+                throw new InvalidOperationException($"自检失败：per 数量 {per.Count} != 赛道数 {cids.Count}");
+            foreach (var cid in cids)
+                if (((string?)per[cid]!["t"])?.Length != 1828)
+                    throw new InvalidOperationException($"自检失败：{cid} 的 per.t 长度不是 1828");
+
+            var cm = ReadBr(cmPath);
+            var skillCount = (int)cm["meta"]!["skillCount"]!;
+            var body = (JObject)cm["body"]!;
+            var cells = 0;
+            foreach (var cid in cids)
+                for (int st = 0; st < 4; st++)
+                    cells += ((JObject)body[cid]![st.ToString()]!).Count;
+            if (cells != cids.Count * 4 * skillCount)
+                throw new InvalidOperationException($"自检失败：格子数 {cells} != {cids.Count}×4×{skillCount}");
+        }
+
+        static string Sha256Hex(string text)
+            => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+    }
+}
