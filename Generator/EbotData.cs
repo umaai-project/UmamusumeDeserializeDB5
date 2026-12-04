@@ -10,10 +10,11 @@ using System.Text.RegularExpressions;
 namespace UmamusumeDeserializeDB5.Generator
 {
     /// <summary>
-    /// 抓取 Ebot 站点（shadysidedev.cn）的预计算数据，生成 skill_course_factor.br 与 skill_champion_meeting.br。
-    /// 站点无 API：赛道/技能/档位在 shot.html 引用的 img/x/&lt;hash&gt;.js（EBD.spData），
-    /// 因子表在 shot.html 的内联 JSON，马身在 db/&lt;courseId&gt;.js（JSONP）。
-    /// 文件名与内联顺序都会变，一律按内容特征定位；找不到就报错，不做静默降级。
+    /// 抓取 Ebot 站点（ebot-uma.cn）的预计算数据，生成 skill_course_factor.br 与 skill_champion_meeting.br。
+    /// 站点无 API：赛道/技能/档位在 shot.html 引用的脚本（EBD["spData"]），因子与继承 id 在同页的
+    /// EBD["studScoreData"]；database.html 引用的脚本里 EBD["dbCore"] 给技能表、EBD["dbSim"] 给 ref 表；
+    /// 马身在 db/&lt;courseId&gt;.js（JSONP）。
+    /// 文件名与页面顺序都会变，一律按 EBD 键定位；找不到就报错，不做静默降级。
     /// 每次运行都重新抓取，不做本地缓存。
     /// </summary>
     internal static class EbotData
@@ -21,10 +22,9 @@ namespace UmamusumeDeserializeDB5.Generator
         public const string COURSE_FACTOR_FILE = "skill_course_factor.br";
         public const string CHAMPION_MEETING_FILE = "skill_champion_meeting.br";
 
-        const string BaseUrl = "https://www.shadysidedev.cn/";
+        const string BaseUrl = "https://ebot-uma.cn/";
         const int TimeoutSeconds = 120;
         static readonly string[] Styles = ["逃", "先", "差", "追"];
-        const string SpMarker = "[\"spData\"]=";
         const string DbcMarker = "window.__dbc(";
 
         public static async Task<bool> GenerateAsync(string outputDir)
@@ -57,16 +57,15 @@ namespace UmamusumeDeserializeDB5.Generator
 
             AnsiConsole.MarkupLine("[grey]抓取 Ebot 站点数据…[/]");
             var shotHtml = await FetchTextAsync(http, BaseUrl + "shot.html");
-            var shotData = FindInlineJson(shotHtml, o => o["fac"] is JObject && o["inhIds"] is JArray)
-                ?? throw new InvalidOperationException("shot.html 里找不到含 fac/inhIds 的内联 JSON，站点结构可能已变化");
-
-            var (spSource, spUrl) = await FetchSpDataAsync(http, shotHtml);
-            var sp = ParseSpData(spSource);
+            var shotPacks = await FetchEbdSourcesAsync(http, shotHtml, "spData", "studScoreData");
+            var (spSource, spUrl) = shotPacks["spData"];
+            var sp = ParseEbd(spSource, "spData");
+            var shotData = ParseEbd(shotPacks["studScoreData"].Text, "studScoreData");
             var version = (string?)sp["v"] ?? string.Empty;
             if (version.Length == 0)
                 throw new InvalidOperationException("spData 缺少版本号 v");
 
-            var refMap = await FetchRefMapAsync(http);
+            var (refMap, seasons) = await FetchDatabaseAsync(http);
             AnsiConsole.MarkupLine($"[grey]站点版本 {Markup.Escape(version)}，spData 来自 {Markup.Escape(spUrl)}[/]");
 
             var up = ((JArray)sp["up"]!).Select(u => (string)u[0]!).ToList();
@@ -87,7 +86,7 @@ namespace UmamusumeDeserializeDB5.Generator
 
             // skill_course_factor = 当期大赛 + 竞技场，只含档位
             var cfCids = up.Concat(jjc).Distinct().ToList();
-            var coursePkg = BuildCourseFactor(sp, shotData, refMap, spSource, version, cfCids, up, jjc);
+            var coursePkg = BuildCourseFactor(sp, shotData, refMap, seasons, spSource, version, cfCids, up, jjc);
             var cfPath = Path.Combine(outputDir, COURSE_FACTOR_FILE);
             SaveBr(cfPath, coursePkg);
 
@@ -100,11 +99,11 @@ namespace UmamusumeDeserializeDB5.Generator
             var cmPath = Path.Combine(outputDir, CHAMPION_MEETING_FILE);
             SaveBr(cmPath, meetingPkg);
 
-            SelfCheck(cfPath, cmPath, cfCids, cmCids);
+            SelfCheck(cfPath, cmPath, cfCids, cmCids, seasons.Count);
 
             sw.Stop();
             AnsiConsole.MarkupLine(
-                $"[green]Ebot 数据包完成[/] 技能 {meetingPkg["meta"]!["skillCount"]} / " +
+                $"[green]Ebot 数据包完成[/] 技能 {meetingPkg["meta"]!["skillCount"]} / 赛季技能 {seasons.Count} / " +
                 $"{COURSE_FACTOR_FILE} 赛道 {cfCids.Count}（大赛 {up.Count} + 竞技场 {jjc.Count}）{new FileInfo(cfPath).Length} B / " +
                 $"{CHAMPION_MEETING_FILE} 赛道 {((JArray)meetingPkg["meta"]!["courses"]!).Count}（目标 {cmCids.Count}）{new FileInfo(cmPath).Length} B / " +
                 $"{sw.Elapsed.TotalSeconds:F1}s");
@@ -133,49 +132,105 @@ namespace UmamusumeDeserializeDB5.Generator
             return Encoding.UTF8.GetString(await resp.Content.ReadAsByteArrayAsync());
         }
 
-        static async Task<(string Text, string Url)> FetchSpDataAsync(HttpClient http, string shotHtml)
+        /// <summary>按 EBD 键在页面引用的脚本里定位数据源，同一页面只顺序抓一遍脚本</summary>
+        static async Task<Dictionary<string, (string Text, string Url)>> FetchEbdSourcesAsync(
+            HttpClient http, string pageHtml, params string[] keys)
         {
-            foreach (var src in FindScriptSrcs(shotHtml))
+            var found = new Dictionary<string, (string Text, string Url)>();
+            foreach (var src in FindScriptSrcs(pageHtml))
             {
+                if (found.Count == keys.Length)
+                    break;
                 if (src.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                     src.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                     continue;
                 var url = new Uri(new Uri(BaseUrl), src).ToString();
                 var text = await FetchTextAsync(http, url);
-                if (text.Contains(SpMarker, StringComparison.Ordinal))
-                    return (text, url);
+                foreach (var key in keys)
+                {
+                    if (found.ContainsKey(key))
+                        continue;
+                    if (text.Contains(EbdMarker(key), StringComparison.Ordinal))
+                        found[key] = (text, url);
+                }
             }
-            throw new InvalidOperationException("shot.html 引用的脚本里没有 EBD.spData");
+
+            var missing = keys.Where(k => !found.ContainsKey(k)).ToList();
+            if (missing.Count > 0)
+                throw new InvalidOperationException(
+                    "页面引用的脚本里没有这些 EBD 键：" + string.Join(", ", missing) + "，站点结构可能已变化");
+            return found;
         }
 
-        static async Task<Dictionary<string, long>> FetchRefMapAsync(HttpClient http)
+        static string EbdMarker(string key) => "[\"" + key + "\"]=";
+
+        static async Task<(Dictionary<string, long> RefMap, Dictionary<string, string> Seasons)> FetchDatabaseAsync(HttpClient http)
         {
             var html = await FetchTextAsync(http, BaseUrl + "database.html");
-            var sim = FindInlineJson(html, o => o["ref"] is JObject && o["crs"] is JToken);
+
+            var packs = await FetchEbdSourcesAsync(http, html, "dbSim", "dbCore");
+
+            // ref：dbSim 的 ref 表，只取整数项
             var map = new Dictionary<string, long>();
-            if (sim is null)
-            {
-                AnsiConsole.MarkupLine("[yellow]database.html 里没找到含 ref/crs 的内联 JSON，upcoming.ref 留空[/]");
-                return map;
-            }
+            var sim = ParseEbd(packs["dbSim"].Text, "dbSim");
             foreach (var p in ((JObject)sim["ref"]!).Properties())
                 if (p.Value.Type == JTokenType.Integer)
                     map[p.Name] = (long)p.Value;
-            return map;
+
+            // 技能赛季：dbCore.skills[i][9] 原文（「春天」「秋或冬」「春或樱花季」），按原文保留、不做首字压缩
+            var seasons = new Dictionary<string, string>();
+            var core = ParseEbd(packs["dbCore"].Text, "dbCore");
+            foreach (var s in (JArray)core["skills"]!)
+            {
+                if (s is not JArray row || row.Count < 10 || row[0]?.Type != JTokenType.Integer)
+                    continue;
+                var raw = (string?)row[9] ?? string.Empty;
+                if (raw.Length == 0 || raw.IndexOfAny(['春', '夏', '秋', '冬']) < 0)
+                    continue;
+                seasons[((long)row[0]!).ToString()] = raw;
+            }
+            if (seasons.Count == 0)
+                throw new InvalidOperationException("dbCore.skills 第 9 列没有赛季标记，站点结构可能已变化");
+
+            return (map, seasons);
         }
 
         // ---------- 解析 ----------
 
-        static JObject ParseSpData(string source)
+        static JObject ParseEbd(string source, string key)
         {
-            var i = source.IndexOf(SpMarker, StringComparison.Ordinal);
+            var marker = EbdMarker(key);
+            var i = source.IndexOf(marker, StringComparison.Ordinal);
             if (i < 0)
-                throw new InvalidOperationException("spData 脚本里没有 [\"spData\"]= 标记");
-            var start = i + SpMarker.Length;
-            var end = source.LastIndexOf(';');
-            if (end <= start)
-                throw new InvalidOperationException("spData 脚本结尾缺少分号");
-            return JObject.Parse(source[start..end].Trim());
+                throw new InvalidOperationException("脚本里没有 " + marker + " 标记");
+            var start = i + marker.Length;
+            var end = FindJsonEnd(source, start);
+            if (end < 0)
+                throw new InvalidOperationException("EBD[" + key + "] 的值不是完整的 JSON 对象");
+            return JObject.Parse(source[start..(end + 1)]);
+        }
+
+        /// <summary>从 start 处的 '{' 起找配对的花括号，跳过字符串内的括号</summary>
+        static int FindJsonEnd(string source, int start)
+        {
+            var depth = 0;
+            var inString = false;
+            var escape = false;
+            for (var i = start; i < source.Length; i++)
+            {
+                var c = source[i];
+                if (inString)
+                {
+                    if (escape) escape = false;
+                    else if (c == '\\') escape = true;
+                    else if (c == '"') inString = false;
+                    continue;
+                }
+                if (c == '"') inString = true;
+                else if (c == '{') depth++;
+                else if (c == '}' && --depth == 0) return i;
+            }
+            return -1;
         }
 
         static JObject ParseJsonp(string txt, string expectCid)
@@ -192,22 +247,6 @@ namespace UmamusumeDeserializeDB5.Generator
                 throw new InvalidOperationException($"courseId 不匹配：文件内 {cid}，期望 {expectCid}");
             var body = Regex.Replace(rest[(comma + 1)..].Trim(), @"\)\s*;?\s*$", string.Empty);
             return JObject.Parse(body);
-        }
-
-        static JObject? FindInlineJson(string html, Func<JObject, bool> predicate)
-        {
-            foreach (Match m in Regex.Matches(html, @"<script(?![^>]*\bsrc\s*=)[^>]*>([\s\S]*?)</script>", RegexOptions.IgnoreCase))
-            {
-                var body = m.Groups[1].Value.Trim();
-                if (body.Length == 0 || body[0] != '{')
-                    continue;
-                JObject obj;
-                try { obj = JObject.Parse(body); }
-                catch { continue; }
-                if (predicate(obj))
-                    return obj;
-            }
-            return null;
         }
 
         static List<string> FindScriptSrcs(string html)
@@ -259,8 +298,8 @@ namespace UmamusumeDeserializeDB5.Generator
         // ---------- 构建 ----------
 
         static JObject BuildCourseFactor(
-            JObject sp, JObject shotData, Dictionary<string, long> refMap, string spSource, string version,
-            List<string> keep, List<string> upCids, List<string> jjcCids)
+            JObject sp, JObject shotData, Dictionary<string, long> refMap, Dictionary<string, string> seasons,
+            string spSource, string version, List<string> keep, List<string> upCids, List<string> jjcCids)
         {
             var up = (JArray)sp["up"]!;
             var per = (JObject)sp["per"]!;
@@ -322,7 +361,8 @@ namespace UmamusumeDeserializeDB5.Generator
                 ["per"] = perOut,
                 ["gates"] = sp["gates"]!.DeepClone(),
                 ["inhIds"] = shotData["inhIds"]!.DeepClone(),
-                ["factors"] = factors
+                ["factors"] = factors,
+                ["seasons"] = new JObject(seasons.Select(kv => new JProperty(kv.Key, kv.Value)))
             };
         }
 
@@ -497,7 +537,7 @@ namespace UmamusumeDeserializeDB5.Generator
         static JToken ReadBr(string path)
             => JToken.Parse(Encoding.UTF8.GetString(Brotli.Decompress(File.ReadAllBytes(path))));
 
-        static void SelfCheck(string cfPath, string cmPath, List<string> cfCids, List<string> cmCids)
+        static void SelfCheck(string cfPath, string cmPath, List<string> cfCids, List<string> cmCids, int seasonCount)
         {
             var cf = ReadBr(cfPath);
             var per = (JObject)cf["per"]!;
@@ -506,6 +546,16 @@ namespace UmamusumeDeserializeDB5.Generator
             foreach (var cid in cfCids)
                 if (((string?)per[cid]!["t"])?.Length != 1828)
                     throw new InvalidOperationException($"自检失败：{cid} 的 per.t 长度不是 1828");
+
+            // 赛季必须落进档位包，且至少一个季节技能能在档位技能表里找到
+            var seasons = cf["seasons"] as JObject
+                ?? throw new InvalidOperationException("自检失败：skill_course_factor 缺少 seasons");
+            if (seasons.Count != seasonCount)
+                throw new InvalidOperationException($"自检失败：seasons 数量 {seasons.Count} != {seasonCount}");
+            var skillIds = ((JArray)cf["skills"]!).Select(x => (long)x[0]!).ToHashSet();
+            var inTable = seasons.Properties().Count(p => long.TryParse(p.Name, out var sid) && skillIds.Contains(sid));
+            if (inTable == 0)
+                throw new InvalidOperationException("自检失败：seasons 里没有一个季节技能落在档位技能表内");
 
             var cm = ReadBr(cmPath);
             var skillCount = (int)cm["meta"]!["skillCount"]!;
