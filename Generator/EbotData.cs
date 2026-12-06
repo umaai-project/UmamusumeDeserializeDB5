@@ -65,7 +65,7 @@ namespace UmamusumeDeserializeDB5.Generator
             if (version.Length == 0)
                 throw new InvalidOperationException("spData 缺少版本号 v");
 
-            var (refMap, seasons) = await FetchDatabaseAsync(http);
+            var (refMap, seasons, dbHtml, dbCoreSource, dbSimSource) = await FetchDatabaseAsync(http);
             AnsiConsole.MarkupLine($"[grey]站点版本 {Markup.Escape(version)}，spData 来自 {Markup.Escape(spUrl)}[/]");
 
             var up = ((JArray)sp["up"]!).Select(u => (string)u[0]!).ToList();
@@ -95,7 +95,8 @@ namespace UmamusumeDeserializeDB5.Generator
             var cmCourses = new JArray(((JArray)sp["courses"]!)
                 .Where(c => cmCids.Contains((string)c[0]!))
                 .Select(c => c.DeepClone()));
-            var meetingPkg = await BuildChampionMeetingAsync(http, cmCids, cmCourses, version, up, g1);
+            var meetingPkg = await BuildChampionMeetingAsync(
+                http, cmCids, cmCourses, version, up, g1, dbHtml, dbCoreSource, dbSimSource);
             var cmPath = Path.Combine(outputDir, CHAMPION_MEETING_FILE);
             SaveBr(cmPath, meetingPkg);
 
@@ -164,7 +165,8 @@ namespace UmamusumeDeserializeDB5.Generator
 
         static string EbdMarker(string key) => "[\"" + key + "\"]=";
 
-        static async Task<(Dictionary<string, long> RefMap, Dictionary<string, string> Seasons)> FetchDatabaseAsync(HttpClient http)
+        static async Task<(Dictionary<string, long> RefMap, Dictionary<string, string> Seasons,
+            string Html, string CoreSource, string SimSource)> FetchDatabaseAsync(HttpClient http)
         {
             var html = await FetchTextAsync(http, BaseUrl + "database.html");
 
@@ -192,7 +194,115 @@ namespace UmamusumeDeserializeDB5.Generator
             if (seasons.Count == 0)
                 throw new InvalidOperationException("dbCore.skills 第 9 列没有赛季标记，站点结构可能已变化");
 
-            return (map, seasons);
+            return (map, seasons, html, packs["dbCore"].Text, packs["dbSim"].Text);
+        }
+
+        /// <summary>
+        /// 调 tools/ebot-body/calc.cjs，用站点模拟器引擎离线算每赛道每跑法的单独马身。
+        /// 失败或 Node 不可用时返回 null，调用方回退到站点预计算表（db/&lt;cid&gt;.js）。
+        /// </summary>
+        static async Task<JObject?> TryBuildSimulatorBodyAsync(
+            List<string> courseIds, string dbHtml, string coreSource, string simSource)
+        {
+            var tool = Path.Combine(AppContext.BaseDirectory, "tools", "ebot-body", "calc.cjs");
+            if (!File.Exists(tool))
+            {
+                AnsiConsole.MarkupLine("[yellow]找不到 tools/ebot-body/calc.cjs，马身沿用站点预计算表[/]");
+                return null;
+            }
+            // 站点改版检测：ENG/UI 两段内联脚本是计算引擎的锚点，缺失就不要调 node 了
+            if (!dbHtml.Contains("const ENG = (() =>", StringComparison.Ordinal)
+                || !dbHtml.Contains("function soloOf(", StringComparison.Ordinal))
+            {
+                AnsiConsole.MarkupLine("[yellow]database.html 里找不到计算引擎标记（const ENG / soloOf），站点结构可能已变化，马身沿用预计算表[/]");
+                return null;
+            }
+
+            var dir = Path.Combine(Path.GetTempPath(), "ebot-body-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var htmlPath = Path.Combine(dir, "database.html");
+                var corePath = Path.Combine(dir, "dbCore.js");
+                var simPath = Path.Combine(dir, "dbSim.js");
+                var outPath = Path.Combine(dir, "body.json");
+                await File.WriteAllTextAsync(htmlPath, dbHtml);
+                await File.WriteAllTextAsync(corePath, coreSource);
+                await File.WriteAllTextAsync(simPath, simSource);
+
+                var psi = new ProcessStartInfo("node")
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                // 用户全局的 NODE_OPTIONS/NODE_PATH（如 --loader ts-node/esm）会被子进程继承，
+                // 导致 node 还没执行脚本就报 ERR_MODULE_NOT_FOUND；工具本身不依赖它们。
+                psi.Environment.Remove("NODE_OPTIONS");
+                psi.Environment.Remove("NODE_PATH");
+                foreach (var arg in new[]
+                {
+                    tool, "--html", htmlPath, "--core", corePath, "--sim", simPath,
+                    "--courses", string.Join(",", courseIds), "--out", outPath
+                })
+                    psi.ArgumentList.Add(arg);
+
+                using var proc = Process.Start(psi);
+                if (proc is null)
+                {
+                    AnsiConsole.MarkupLine("[yellow]无法启动 node，马身沿用站点预计算表[/]");
+                    return null;
+                }
+                // 实时转发工具输出（每赛道一行进度），同时收集完整日志
+                var stdoutLines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+                var stderrText = new System.Text.StringBuilder();
+                proc.OutputDataReceived += (_, e) =>
+                {
+                    if (e.Data is null)
+                        return;
+                    stdoutLines.Enqueue(e.Data);
+                    if (e.Data.StartsWith('[') || e.Data.StartsWith("courses=") || e.Data.StartsWith("ok:"))
+                        AnsiConsole.MarkupLine($"[grey]{Markup.Escape(e.Data)}[/]");
+                };
+                proc.ErrorDataReceived += (_, e) =>
+                {
+                    if (e.Data is not null)
+                        lock (stderrText) stderrText.AppendLine(e.Data);
+                };
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                await proc.WaitForExitAsync();
+                proc.WaitForExit(); // 等异步输出投递完毕
+                var stdout = string.Join(Environment.NewLine, stdoutLines);
+                var stderr = stderrText.ToString();
+                if (proc.ExitCode != 0 || !File.Exists(outPath))
+                {
+                    // 终端会截断长错误，完整 stderr 落盘再看
+                    var logPath = Path.Combine(Path.GetTempPath(), "ebot-body-error.log");
+                    await File.WriteAllTextAsync(logPath, string.Join(
+                        Environment.NewLine,
+                        $"exit={proc.ExitCode}",
+                        $"node={NodeVersion()}",
+                        "--- stdout ---", stdout,
+                        "--- stderr ---", stderr));
+                    AnsiConsole.MarkupLine($"[yellow]模拟器马身计算失败（{proc.ExitCode}），完整日志：{Markup.Escape(logPath)}[/]");
+                    foreach (var line in stderr.Split('\n').Take(12))
+                        AnsiConsole.MarkupLine($"[yellow]  {Markup.Escape(line.TrimEnd())}[/]");
+                    return null;
+                }
+                AnsiConsole.MarkupLine($"[grey]{Markup.Escape(stdout.Trim())}[/]");
+                return JObject.Parse(await File.ReadAllTextAsync(outPath));
+            }
+            catch (Exception e)
+            {
+                AnsiConsole.MarkupLine($"[yellow]模拟器马身计算不可用：{Markup.Escape(e.Message)}[/]");
+                return null;
+            }
+            finally
+            {
+                try { Directory.Delete(dir, true); } catch { }
+            }
         }
 
         // ---------- 解析 ----------
@@ -368,7 +478,8 @@ namespace UmamusumeDeserializeDB5.Generator
 
         static async Task<JObject> BuildChampionMeetingAsync(
             HttpClient http, List<string> cids, JArray courses, string version,
-            List<string> upCids, List<string> g1Cids)
+            List<string> upCids, List<string> g1Cids,
+            string dbHtml, string dbCoreSource, string dbSimSource)
         {
             var raws = new Dictionary<string, string>();
             var fetchedAt = new JObject();
@@ -391,7 +502,9 @@ namespace UmamusumeDeserializeDB5.Generator
             if (raws.Count == 0)
                 throw new InvalidOperationException("所有赛道都取不到马身数据，站点结构可能已变化");
 
+            // 只对站点真有马身数据的赛道跑模拟器，省掉 404 赛道的无效计算
             var availCids = cids.Where(c => raws.ContainsKey(c)).ToList();
+            var simBody = await TryBuildSimulatorBodyAsync(availCids, dbHtml, dbCoreSource, dbSimSource);
 
             var body = new JObject();
             var score = new JObject();
@@ -457,10 +570,16 @@ namespace UmamusumeDeserializeDB5.Generator
                     }
                 }
 
-                body[cid] = b;
+                // 马身与浮动优先用模拟器口径；评分仍来自站点预计算表
+                body[cid] = simBody?["body"]?[cid] is JObject simB ? simB : b;
                 score[cid] = s;
-                range[cid] = g;
+                range[cid] = simBody?["range"]?[cid] is JObject simR ? simR : g;
             }
+
+            if (simBody is not null)
+                skillCount = (simBody["body"] as JObject)?.Properties().FirstOrDefault()?.Value?["0"] is JObject first
+                    ? first.Count
+                    : skillCount;
 
             var engineHash = "sha256:" + Sha256Hex(string.Join("\n", availCids.Select(c => raws[c])))[..32];
 
@@ -477,6 +596,7 @@ namespace UmamusumeDeserializeDB5.Generator
                 ["missing"] = new JArray(missing),
                 ["styles"] = new JArray(Styles),
                 ["skillCount"] = skillCount,
+                ["bodySource"] = simBody is null ? "periodic(db js)" : "simulator",
                 ["panel"] = new JObject
                 {
                     ["sp"] = 2200, ["po"] = 1700, ["gu"] = 1200, ["wi"] = 1600, ["st"] = "perCourse"
@@ -558,17 +678,29 @@ namespace UmamusumeDeserializeDB5.Generator
                 throw new InvalidOperationException("自检失败：seasons 里没有一个季节技能落在档位技能表内");
 
             var cm = ReadBr(cmPath);
-            var skillCount = (int)cm["meta"]!["skillCount"]!;
             var body = (JObject)cm["body"]!;
             var bodyCids = body.Properties().Select(p => p.Name).ToList();
             if (bodyCids.Count == 0)
                 throw new InvalidOperationException("自检失败：马身包没有赛道");
-            var cells = 0;
+            // 模拟器口径下每赛道技能数可能不同，只要求每个跑法有足够数据
             foreach (var cid in bodyCids)
                 for (int st = 0; st < 4; st++)
-                    cells += ((JObject)body[cid]![st.ToString()]!).Count;
-            if (cells != bodyCids.Count * 4 * skillCount)
-                throw new InvalidOperationException($"自检失败：马身格子数 {cells} != {bodyCids.Count}×4×{skillCount}");
+                {
+                    var slot = body[cid]![st.ToString()] as JObject;
+                    if (slot is null || slot.Count < 300)
+                        throw new InvalidOperationException($"自检失败：{cid}/style{st} 马身数据不足（{slot?.Count ?? 0}）");
+                }
+        }
+
+        static string NodeVersion()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("node", "--version") { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
+                using var p = Process.Start(psi);
+                return p is null ? "unknown" : p.StandardOutput.ReadToEnd().Trim();
+            }
+            catch { return "unavailable"; }
         }
 
         static string Sha256Hex(string text)
