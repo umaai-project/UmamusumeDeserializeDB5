@@ -413,6 +413,9 @@ namespace UmamusumeDeserializeDB5.Generator
         {
             var up = (JArray)sp["up"]!;
             var per = (JObject)sp["per"]!;
+            var skillCount = ((JArray)sp["skills"]!).Count;
+            if (skillCount == 0)
+                throw new InvalidOperationException("spData.skills 为空，站点结构可能已变化");
 
             var missing = keep.Where(k => !per.ContainsKey(k)).ToList();
             if (missing.Count > 0)
@@ -460,7 +463,7 @@ namespace UmamusumeDeserializeDB5.Generator
                     ["upcoming"] = new JArray(upCids),
                     ["jjc"] = new JArray(jjcCids)
                 },
-                ["note"] = "只含档位（per.t/k/r，457 技能×4 跑法），覆盖当期大赛与竞技场；不含马身"
+                ["note"] = $"只含档位（per.t/k/r，{skillCount} 技能×4 跑法），覆盖当期大赛与竞技场；不含马身"
             };
 
             return new JObject
@@ -663,9 +666,19 @@ namespace UmamusumeDeserializeDB5.Generator
             var per = (JObject)cf["per"]!;
             if (per.Count != cfCids.Count)
                 throw new InvalidOperationException($"自检失败：per 数量 {per.Count} != 档位赛道数 {cfCids.Count}");
+            // 技能会插在 skills 列表中间，长度按 skills.length 动态校验，不能写死技能数
+            var nSkills = ((JArray)cf["skills"]!).Count;
             foreach (var cid in cfCids)
-                if (((string?)per[cid]!["t"])?.Length != 1828)
-                    throw new InvalidOperationException($"自检失败：{cid} 的 per.t 长度不是 1828");
+            {
+                var slot = per[cid] as JObject
+                    ?? throw new InvalidOperationException($"自检失败：{cid} 的 per 不是对象");
+                var tLen = ((string?)slot["t"])?.Length ?? -1;
+                var kLen = ((string?)slot["k"])?.Length ?? -1;
+                var rLen = ((string?)slot["r"])?.Length ?? -1;
+                if (tLen != nSkills * 4 || kLen != nSkills * 4 || rLen != nSkills * 8)
+                    throw new InvalidOperationException(
+                        $"自检失败：{cid} 的 per 长度不符（t {tLen}、k {kLen}、r {rLen}，技能数 {nSkills}，期望 t/k {nSkills * 4}、r {nSkills * 8}）");
+            }
 
             // 赛季必须落进档位包，且至少一个季节技能能在档位技能表里找到
             var seasons = cf["seasons"] as JObject
